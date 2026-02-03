@@ -362,7 +362,7 @@ class MotorNode(NodeHTTPService):
         self.publish_status()
 
     def on_stop_recording(self):
-        logger.info("[Record] STOP motor")
+        logger.info(f"[Record] STOP motor, buffer_size={len(self.local_buffer)}")
         self.status = NodeStatus.SAVING
         self.publish_status()
 
@@ -415,8 +415,9 @@ class MotorNode(NodeHTTPService):
         stale_threshold = 0.1  # 100ms without updates considered stale
         last_logged_stale_time = 0.0
         consecutive_stale = 0
-        max_consecutive_stale = int(2.0 / stale_threshold)  # ~2s timeout
+        max_consecutive_stale = int(2.0 * self.target_freq)  # ~2s timeout (300 iters at 150Hz)
         preview_iter = 0  # Counter for preview decimation
+        _rec_iter = 0  # DEBUG: Track iterations while recording
 
         while self.is_running:
             # Decide whether to lock gripper position
@@ -449,10 +450,20 @@ class MotorNode(NodeHTTPService):
             # Read state if recording OR preview is active
             should_read_state = self.is_recording or self.preview_queue is not None
             if should_read_state:
+                # DEBUG: Log first few recording iterations to verify main_loop sees recording
+                if self.is_recording:
+                    _rec_iter += 1
+                    if _rec_iter <= 3:
+                        logger.info(f"[DEBUG] Recording iter {_rec_iter}: should_read={should_read_state}")
+
                 try:
                     state = self.driver.get_state()
                     now = get_time()
                     data_age = now - state.last_update_time
+
+                    # DEBUG: Log data age for first few iterations
+                    if self.is_recording and _rec_iter <= 3:
+                        logger.info(f"[DEBUG] data_age={data_age:.4f}s, stale_threshold={stale_threshold}")
 
                     # Handle stale data detection (only during recording)
                     if self.is_recording and data_age > stale_threshold:
@@ -498,6 +509,10 @@ class MotorNode(NodeHTTPService):
                         }
                         self.local_buffer.append(record)
                         self.iter_idx += 1
+
+                        # DEBUG: Log when first record is added
+                        if len(self.local_buffer) == 1:
+                            logger.info(f"[DEBUG] First record added to buffer")
 
                         # Batch send to writer thread
                         if len(self.local_buffer) >= self.batch_size:
