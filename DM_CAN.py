@@ -132,6 +132,7 @@ class MotorControl:
         data_buf[6] = ((kd_uint & 0xf) << 4) | ((tau_uint >> 8) & 0xf)
         data_buf[7] = tau_uint & 0xff
         self.__send_data(DM_Motor.SlaveID, data_buf)
+        sleep(0.005)  # 5ms wait for motor response
         processed_ids = self.recv()  # receive the data from serial port
         # Check if we got a response from this motor
         if DM_Motor.MasterID not in processed_ids:

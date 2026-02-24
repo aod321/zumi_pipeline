@@ -28,6 +28,31 @@ class ZMQConfig:
 
 
 @dataclass
+class ZMQDataConfig:
+    """ZMQ data ports for stateless sensor nodes (V2 architecture)."""
+    MOTOR_DATA_PORT: int = 5560
+    UVC_DATA_PORT: int = 5561
+    GOPRO_META_PORT: int = 5562
+
+
+@dataclass
+class ZeroconfConfig:
+    """mDNS service types for Zeroconf discovery."""
+    MOTOR_SERVICE: str = "_zumi-motor._tcp.local."
+    UVC_SERVICE: str = "_zumi-uvc._tcp.local."
+    GOPRO_SERVICE: str = "_zumi-gopro._tcp.local."
+    RECORDER_SERVICE: str = "_zumi-recorder._tcp.local."
+
+
+@dataclass
+class RecorderConfig:
+    """Recorder (V2) configuration."""
+    HTTP_PORT: int = 8100
+    FOXGLOVE_PORT: int = 8765
+    MCAP_COMPRESSION: str = "zstd"
+
+
+@dataclass
 class HttpNodeConfig:
     GOPRO_URL: str = "http://127.0.0.1:8001"
     MOTOR_URL: str = "http://127.0.0.1:8002"
@@ -43,8 +68,10 @@ class HttpNodeConfig:
 @dataclass
 class MotorConfig:
     DRIVER: str = "dm"
-    SLAVE_ID: int = 0x16
-    MASTER_ID: int = 0x26
+    #SLAVE_ID: int = 0x16
+    #MASTER_ID: int = 0x26
+    SLAVE_ID: int = 0x37
+    MASTER_ID: int = 0x47
     SERIAL_PORT: str = "/dev/dm_can0"
     TARGET_FREQ: float = 150.0  # Motor control loop frequency (Hz)
     LOCK_DURATION: float = 0  # Lock gripper position for first N seconds (0 = no lock)
@@ -121,5 +148,22 @@ MOTOR_CONF = MotorConfig()
 GOPRO_CONF = GoProConfig()
 UVC_CONF = UvcConfig()
 PREVIEW_CONF = PreviewConfig()
+
+@dataclass
+class HardwareMaskConfig:
+    """Configuration for hardware_mask monitoring from rapid_driver."""
+    ENABLED: bool = True
+    SHM_PATH: str = "/dev/shm/rapid_hardware_mask"
+    REGISTRY_PATH: str = "~/.config/rapid_driver/registry.toml"
+    POLL_INTERVAL: float = 0.01  # 100Hz polling
+    MCAP_DECIMATION: int = 10    # -> 10Hz recording
+    FOXGLOVE_DECIMATION: int = 20  # -> 5Hz visualization
+
+
+# V2 architecture configs
+ZMQ_DATA_CONF = ZMQDataConfig()
+ZEROCONF_CONF = ZeroconfConfig()
+RECORDER_CONF = RecorderConfig()
+HARDWARE_MASK_CONF = HardwareMaskConfig()
 
 STORAGE_CONF.DATA_DIR.mkdir(exist_ok=True, parents=True)

@@ -12,7 +12,22 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from zumi_config import GOPRO_CONF, HTTP_CONF, NodeStatus, STORAGE_CONF, get_default_gripper_id, get_gripper_mapping
+import socket
+
+import msgpack
+import zmq
+from zeroconf import ServiceInfo, Zeroconf
+
+from zumi_config import (
+    GOPRO_CONF,
+    HTTP_CONF,
+    NodeStatus,
+    STORAGE_CONF,
+    ZEROCONF_CONF,
+    ZMQ_DATA_CONF,
+    get_default_gripper_id,
+    get_gripper_mapping,
+)
 from zumi_core import NodeHTTPService
 from fastapi import Body, HTTPException
 
@@ -155,6 +170,17 @@ class GoProNode(NodeHTTPService):
         self.is_downloading = False
         self.download_history = {}  # {(run_id, episode): (folder, filename)}
         self._download_task = None  # (run_id, episode, folder, filename) for current download
+
+        # V2: Zeroconf service registration
+        self.zeroconf: Optional[Zeroconf] = None
+        self.service_info: Optional[ServiceInfo] = None
+
+        # V2: ZMQ metadata publisher (for Recorder to receive start/stop times)
+        self.zmq_ctx = zmq.Context()
+        self.metadata_pub = self.zmq_ctx.socket(zmq.PUB)
+        self.metadata_pub.setsockopt(zmq.SNDHWM, 100)
+        self.metadata_pub.bind(f"tcp://*:{ZMQ_DATA_CONF.GOPRO_META_PORT}")
+
         super().__init__(name=f"gopro_{self.gripper_id}", host=HTTP_CONF.GOPRO_HOST, port=port or HTTP_CONF.GOPRO_PORT)
         self._remove_default_download_route()
         self._setup_gopro_routes()
@@ -188,6 +214,58 @@ class GoProNode(NodeHTTPService):
                 raise HTTPException(status_code=500, detail=str(exc))
             return {"status": "ok"}
 
+    def _get_local_ip(self) -> str:
+        """Get local IP address (prefer non-loopback)."""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except Exception:
+            return "127.0.0.1"
+
+    def _register_zeroconf(self):
+        """Register service with Zeroconf for discovery (V2)."""
+        self.zeroconf = Zeroconf()
+        local_ip = self._get_local_ip()
+
+        self.service_info = ServiceInfo(
+            ZEROCONF_CONF.GOPRO_SERVICE,
+            f"{self.name}.{ZEROCONF_CONF.GOPRO_SERVICE}",
+            port=self.port,
+            addresses=[socket.inet_aton(local_ip)],
+            properties={
+                b"data_port": str(ZMQ_DATA_CONF.GOPRO_META_PORT).encode(),
+                b"node_name": self.name.encode(),
+            },
+        )
+        self.zeroconf.register_service(self.service_info)
+        logger.info(f"Zeroconf registered: {self.name} @ {local_ip}:{self.port}")
+
+    def _unregister_zeroconf(self):
+        """Unregister from Zeroconf."""
+        if self.zeroconf and self.service_info:
+            try:
+                self.zeroconf.unregister_service(self.service_info)
+                self.zeroconf.close()
+            except Exception:
+                pass
+        self.zeroconf = None
+        self.service_info = None
+
+    def _publish_metadata(self, data: Dict[str, Any]):
+        """Publish metadata via ZMQ for Recorder (V2)."""
+        if "ts" not in data:
+            data["ts"] = time.time()
+        if "node" not in data:
+            data["node"] = self.name
+        try:
+            payload = msgpack.packb(data, use_bin_type=True)
+            self.metadata_pub.send(payload)
+        except Exception as exc:
+            logger.warning(f"Metadata publish failed: {exc}")
+
     def on_init(self):
         sn = GOPRO_CONF.SN
         ip = GOPRO_CONF.IP
@@ -204,6 +282,9 @@ class GoProNode(NodeHTTPService):
         else:
             logger.info("Skipping audio mute (disabled by user).")
 
+        # V2: Register with Zeroconf
+        self._register_zeroconf()
+
         logger.info("Node Initialized.")
 
     def on_prepare(self, run_id, episode=None):
@@ -217,9 +298,19 @@ class GoProNode(NodeHTTPService):
     def on_start_recording(self, run_id, episode=None):
         self.current_run_id = run_id
         self.current_episode = episode
+        start_time = time.time()
         threading.Thread(target=self.cam.start, daemon=True).start()
         ep_tag = f"ep{episode:03d}" if episode is not None else "ep001"
         logger.info(f"[Record] STARTED Run: {run_id} {ep_tag}")
+
+        # V2: Publish metadata to Recorder
+        self._publish_metadata({
+            "type": "recording_start",
+            "run_id": run_id,
+            "episode": episode,
+            "start_time": start_time,
+        })
+
         self.publish_status()  # Notify orchestrator immediately
 
     def on_stop_recording(self):
@@ -229,6 +320,11 @@ class GoProNode(NodeHTTPService):
         logger.info("[Record] Stopping...")
         self.status = NodeStatus.SAVING
         self.publish_status()  # Notify orchestrator immediately
+
+        stop_time = time.time()
+        run_id = self.current_run_id
+        episode = self.current_episode
+
         try:
             self.cam.stop()
             time.sleep(1.5)
@@ -237,8 +333,19 @@ class GoProNode(NodeHTTPService):
                 folder = info["folder"]
                 filename = info["file"]
                 # Save to history for potential re-download
-                self.download_history[(self.current_run_id, self.current_episode)] = (folder, filename)
+                self.download_history[(run_id, episode)] = (folder, filename)
                 logger.info(f"[Record] Video queued for download: {filename}")
+
+                # V2: Publish metadata to Recorder
+                self._publish_metadata({
+                    "type": "recording_stop",
+                    "run_id": run_id,
+                    "episode": episode,
+                    "stop_time": stop_time,
+                    "gopro_folder": folder,
+                    "gopro_filename": filename,
+                })
+
                 self.status = NodeStatus.IDLE
                 self.publish_status()  # Notify orchestrator immediately
             else:
@@ -387,6 +494,13 @@ class GoProNode(NodeHTTPService):
             logger.error(f"[Discard] Cleanup failed: {exc}")
 
     def on_shutdown(self):
+        # V2: Cleanup Zeroconf and ZMQ
+        self._unregister_zeroconf()
+        try:
+            self.metadata_pub.close(linger=0)
+            self.zmq_ctx.term()
+        except Exception:
+            pass
         logger.info("Shutdown.")
 
     def extra_status(self):

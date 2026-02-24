@@ -1,5 +1,3 @@
-import time
-
 from motor_interface import MotorDriver, MotorState
 
 
@@ -9,74 +7,36 @@ class DMMotorDriver(MotorDriver):
     """
 
     def __init__(self, serial_port: str, slave_id: int, master_id: int, logger=None,
-                 baud: int = 921600, timeout: float = 0.1, auto_set_zero: bool = True):
-        self.logger = logger
+                 baud: int = 921600, timeout: float = 0.5, auto_set_zero: bool = True):
+        from DM_CAN import DM_Motor_Type, Motor, MotorControl, Control_Type
+        import serial
 
-        try:
-            from DM_CAN import DM_Motor_Type, Motor, MotorControl, Control_Type
-            import serial
-        except ImportError as exc:
-            raise ImportError(f"DM_CAN or serial not available: {exc}")
-
-        self.serial_port = serial_port
-        self.slave_id = slave_id
-        self.master_id = master_id
-
-        self.ser = serial.Serial(self.serial_port, baud, timeout=timeout)
-        if not self.ser.is_open:
-            self.ser.open()
-
-        # Clear serial buffers to remove any residual data from previous runs
+        self.ser = serial.Serial(serial_port, baud, timeout=timeout)
         self.ser.reset_input_buffer()
         self.ser.reset_output_buffer()
 
-        self.motor = Motor(DM_Motor_Type.DMH3510, self.slave_id, self.master_id)
+        self.motor = Motor(DM_Motor_Type.DMH3510, slave_id, master_id)
         self.ctrl = MotorControl(self.ser)
         self.ctrl.addMotor(self.motor)
 
-        # Try to disable motor first to clear any residual state
-        try:
-            self.ctrl.disable(self.motor)
-            time.sleep(0.2)
-        except Exception:
-            pass
+        if not self.ctrl.switchControlMode(self.motor, Control_Type.MIT):
+            raise RuntimeError(f"Failed to switch to MIT mode (SlaveID={hex(slave_id)})")
 
-        # Switch to MIT mode with retry mechanism
-        max_retries = 3
-        for attempt in range(max_retries):
-            if self.ctrl.switchControlMode(self.motor, Control_Type.MIT):
-                break
-            if attempt < max_retries - 1:
-                time.sleep(0.5)
-                # Try disable again before retry
-                try:
-                    self.ctrl.disable(self.motor)
-                    time.sleep(0.2)
-                except Exception:
-                    pass
-        else:
-            raise RuntimeError(
-                f"Motor init failed after {max_retries} attempts: check connection and ID config "
-                f"(SlaveID={hex(slave_id)}, MasterID={hex(master_id)}, Port={serial_port})"
-            )
-
-        self.enable()
+        self.ctrl.enable(self.motor)
         if auto_set_zero:
-            self.set_zero()
+            self.ctrl.set_zero_position(self.motor)
 
     def enable(self):
         self.ctrl.enable(self.motor)
 
     def disable(self):
-        try:
-            self.ctrl.disable(self.motor)
-        except Exception:
-            pass
+        self.ctrl.disable(self.motor)
 
     def set_zero(self):
         self.ctrl.set_zero_position(self.motor)
 
-    def command(self, torque: float, position: float = 0.0, velocity: float = 0.0, kp: float = 0.0, kd: float = 0.0):
+    def command(self, torque: float, position: float = 0.0, velocity: float = 0.0,
+                kp: float = 0.0, kd: float = 0.0):
         self.ctrl.controlMIT(self.motor, position, velocity, kp, kd, torque)
 
     def get_state(self) -> MotorState:
@@ -88,18 +48,5 @@ class DMMotorDriver(MotorDriver):
         )
 
     def shutdown(self):
-        # Try to disable motor multiple times to ensure clean state
-        for _ in range(3):
-            try:
-                self.ctrl.disable(self.motor)
-                time.sleep(0.1)
-            except Exception:
-                pass
-
-        if getattr(self, "ser", None) and self.ser.is_open:
-            try:
-                self.ser.reset_input_buffer()
-                self.ser.reset_output_buffer()
-                self.ser.close()
-            except Exception:
-                pass
+        self.ctrl.disable(self.motor)
+        self.ser.close()

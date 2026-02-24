@@ -17,8 +17,15 @@ import click
 import requests
 import zmq
 
-from zumi_config import HTTP_CONF, NodeStatus, STORAGE_CONF, ZMQ_CONF, get_default_gripper_id
+from zumi_config import HTTP_CONF, NodeStatus, RECORDER_CONF, STORAGE_CONF, ZMQ_CONF, get_default_gripper_id
 from validator import validate, ValidationResult
+
+
+# =============================================================================
+# V2 Mode Detection
+# =============================================================================
+
+V2_MODE = os.environ.get("ZUMI_V2", "0") == "1"
 
 
 # =============================================================================
@@ -237,6 +244,58 @@ class NodeClient:
 
     def redownload(self, run_id, episode) -> Result:
         return self._post("/download", {"run_id": run_id, "episode": episode, "redownload": True})
+
+
+# =============================================================================
+# Recorder Client (V2 Architecture)
+# =============================================================================
+
+class RecorderClient:
+    """Client for V2 Recorder service."""
+
+    def __init__(self, base_url: str = None, timeout: float = 2.0):
+        self.base_url = (base_url or f"http://127.0.0.1:{RECORDER_CONF.HTTP_PORT}").rstrip("/")
+        self.timeout = timeout
+        self.name = "recorder"
+
+    def _get(self, path: str) -> Result:
+        try:
+            resp = requests.get(f"{self.base_url}{path}", timeout=self.timeout)
+            resp.raise_for_status()
+            return Result(success=True, data=resp.json())
+        except requests.Timeout:
+            return Result(success=False, error="timeout")
+        except requests.HTTPError as e:
+            return Result(success=False, error=f"HTTP {e.response.status_code}")
+        except Exception as e:
+            return Result(success=False, error=str(e))
+
+    def _post(self, path: str, payload=None) -> Result:
+        try:
+            resp = requests.post(f"{self.base_url}{path}", json=payload or {}, timeout=self.timeout)
+            resp.raise_for_status()
+            return Result(success=True, data=resp.json())
+        except requests.Timeout:
+            return Result(success=False, error="timeout")
+        except requests.HTTPError as e:
+            return Result(success=False, error=f"HTTP {e.response.status_code}")
+        except Exception as e:
+            return Result(success=False, error=str(e))
+
+    def health(self) -> Result:
+        return self._get("/health")
+
+    def status(self) -> Result:
+        return self._get("/status")
+
+    def sensors(self) -> Result:
+        return self._get("/sensors")
+
+    def start(self, run_id: str, episode: int) -> Result:
+        return self._post("/start", {"run_id": run_id, "episode": episode})
+
+    def stop(self) -> Result:
+        return self._post("/stop")
 
 
 # =============================================================================
@@ -531,6 +590,17 @@ def do_prepare(ctx: OrchestratorContext) -> bool:
     ctx.current_episode = get_next_episode_to_record(ctx.run_id)
     click.echo(f"\nPreparing {ctx.run_id} ep{format_episode(ctx.current_episode)}...")
 
+    # V2 mode: only prepare GoPro (Recorder doesn't need prepare)
+    if V2_MODE:
+        gopro = _get_gopro_client(ctx)
+        result = gopro.prepare(ctx.run_id, ctx.current_episode)
+        if not result.success:
+            click.secho(f"Prepare failed: {result.error}", fg="red")
+            return False
+        click.secho("GoPro prepared. Recorder ready.", fg="yellow")
+        return True
+
+    # V1 mode: prepare all clients
     results = [client.prepare(ctx.run_id, ctx.current_episode) for client in ctx.clients]
     failed = [(c.name, r.error) for c, r in zip(ctx.clients, results) if not r.success]
 
@@ -548,6 +618,36 @@ def do_start(ctx: OrchestratorContext) -> bool:
     if ctx.current_episode is None:
         ctx.current_episode = get_next_episode_to_record(ctx.run_id)
 
+    # V2 mode: start Recorder (for motor/uvc) + GoPro separately
+    if V2_MODE:
+        recorder = getattr(ctx, "recorder_client", None)
+        if not recorder:
+            click.secho("\nRecorder client not available!", fg="red")
+            return False
+
+        # Start Recorder (handles motor/uvc data)
+        result = recorder.start(ctx.run_id, ctx.current_episode)
+        if not result.success:
+            click.secho(f"\nRecorder start failed: {result.error}", fg="red")
+            return False
+
+        # Start GoPro (records internally)
+        gopro = _get_gopro_client(ctx)
+        start_ts = time.time() + ctx.delay
+        result = gopro.start(ctx.run_id, ctx.current_episode, start_time=start_ts)
+        if not result.success:
+            # Rollback: stop recorder
+            recorder.stop()
+            click.secho(f"\nGoPro start failed: {result.error}", fg="red")
+            return False
+
+        ctx.next_episode += 1
+        ctx.prepare_sent = False
+        sound.play("start")
+        click.secho(f"\nSTARTED {ctx.run_id} ep{format_episode(ctx.current_episode)} [V2]", fg="green")
+        return True
+
+    # V1 mode: start all clients
     start_ts = time.time() + ctx.delay
     results = [client.start(ctx.run_id, ctx.current_episode, start_time=start_ts)
                for client in ctx.clients]
@@ -566,6 +666,36 @@ def do_start(ctx: OrchestratorContext) -> bool:
 
 def do_stop(ctx: OrchestratorContext) -> bool:
     """Stop recording on all nodes."""
+    # V2 mode: stop Recorder + GoPro separately
+    if V2_MODE:
+        recorder = getattr(ctx, "recorder_client", None)
+        if not recorder:
+            click.secho("\nRecorder client not available!", fg="red")
+            return False
+
+        # Stop GoPro first (it needs time to finalize)
+        gopro = _get_gopro_client(ctx)
+        stop_ts = time.time() + ctx.delay
+        result = gopro.stop(stop_time=stop_ts)
+        if not result.success:
+            click.secho(f"\nGoPro stop failed: {result.error}", fg="yellow")
+            # Continue anyway to stop recorder
+
+        # Stop Recorder
+        result = recorder.stop()
+        if not result.success:
+            click.secho(f"\nRecorder stop failed: {result.error}", fg="red")
+            return False
+
+        ctx.completed_count += 1
+        ctx.last_record = (ctx.run_id, ctx.current_episode)
+        ctx.pending_episodes.append((ctx.run_id, ctx.current_episode))
+        sound.play("stop")
+        click.secho(f"\nSTOPPED {ctx.run_id} ep{format_episode(ctx.current_episode)} [V2]", fg="red")
+        remove_from_recollect(ctx.run_id, ctx.current_episode)
+        return True
+
+    # V1 mode: stop all clients
     stop_ts = time.time() + ctx.delay
     results = [client.stop(stop_time=stop_ts) for client in ctx.clients]
 
@@ -950,14 +1080,29 @@ def handle_key(key: str, state: OrchestratorState, ctx: OrchestratorContext) -> 
     show_default=True,
     help="Validation mode indicator for UI.",
 )
-def main(delay, run_id, tag, validation_mode):
+@click.option("--v2", is_flag=True, help="Use V2 architecture (Recorder + stateless sensors).")
+def main(delay, run_id, tag, validation_mode, v2):
+    global V2_MODE
+    V2_MODE = v2 or V2_MODE  # Allow env var or flag
+
     gripper_id = get_default_gripper_id()
-    clients = [
-        NodeClient(f"gopro_{gripper_id}", HTTP_CONF.GOPRO_URL),
-        NodeClient(f"motor_{gripper_id}", HTTP_CONF.MOTOR_URL),
-        NodeClient(f"uvc_{gripper_id}", HTTP_CONF.UVC_URL),
-    ]
-    expected_names = [c.name for c in clients]
+
+    if V2_MODE:
+        # V2: Only need GoPro client (Recorder handles motor/uvc)
+        clients = [
+            NodeClient(f"gopro_{gripper_id}", HTTP_CONF.GOPRO_URL),
+        ]
+        expected_names = [f"gopro_{gripper_id}"]
+        recorder_client = RecorderClient()
+    else:
+        # V1: Traditional clients
+        clients = [
+            NodeClient(f"gopro_{gripper_id}", HTTP_CONF.GOPRO_URL),
+            NodeClient(f"motor_{gripper_id}", HTTP_CONF.MOTOR_URL),
+            NodeClient(f"uvc_{gripper_id}", HTTP_CONF.UVC_URL),
+        ]
+        expected_names = [c.name for c in clients]
+        recorder_client = None
 
     zmq_ctx = zmq.Context()
     status_socket = zmq_ctx.socket(zmq.SUB)
@@ -992,12 +1137,24 @@ def main(delay, run_id, tag, validation_mode):
     recollect = load_recollect_list(active_run_id)
 
     click.clear()
-    click.secho("=== Zumi Orchestrator 2.0 (HTTP) ===", fg="cyan", bold=True)
+    if V2_MODE:
+        click.secho("=== Zumi Orchestrator 2.0 (V2 - MCAP) ===", fg="cyan", bold=True)
+    else:
+        click.secho("=== Zumi Orchestrator 2.0 (HTTP) ===", fg="cyan", bold=True)
     click.echo(f"[+] Data Dir: {STORAGE_CONF.DATA_DIR}")
     click.echo(f"[+] Run ID: {active_run_id} | Next episode: ep{format_episode(next_episode)}")
     if recollect:
         click.secho(f"[+] Recollect episodes: {recollect}", fg="yellow")
     click.echo(f"[+] Validation mode: {validation_mode}")
+
+    # V2: Check recorder health
+    if V2_MODE:
+        click.echo("[+] Mode: V2 (MCAP + Stateless Sensors)")
+        result = recorder_client.health()
+        if result.success:
+            click.secho("[+] Recorder: ONLINE", fg="green")
+        else:
+            click.secho(f"[!] Recorder: OFFLINE ({result.error})", fg="red")
 
     # Wait for initial node heartbeats
     click.echo("\nWaiting for nodes...")
@@ -1025,6 +1182,9 @@ def main(delay, run_id, tag, validation_mode):
         delay=delay,
         next_episode=next_episode,
     )
+    # V2: Attach recorder client to context
+    if V2_MODE and recorder_client:
+        ctx.recorder_client = recorder_client
 
     refresh_interval = 0.2
 
